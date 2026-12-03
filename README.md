@@ -22,7 +22,7 @@ Asking an AI to "rewrite it in Rust" gives you code that *looks* right and quiet
 
 | | |
 |---|---|
-| 🔍 **Feasibility check first** | Inventories routes, models, schema and Composer packages, and flags blockers (Livewire, Filament, Nova, Spatie…) *before* any code is written. |
+| 🔍 **Feasibility check first** | Inventories routes, models, schema and Composer packages, and flags dependencies that need a replacement *before* any code is written. |
 | 📚 **No hallucinated syntax** | Laravel Rust is in beta. Claude must check the project's official `AGENTS.md`, its `.agents/skills/` and the docs before writing code, not guess from memory. |
 | 🧱 **Strict migration order** | Schema → models → authorization → validation → routes → jobs → mail → views. Each layer builds on a verified one. |
 | 🧪 **Triple verification** | For every unit: ported tests, route-list parity, and **HTTP parity tests** that send identical requests to the PHP and Rust apps and diff the responses. |
@@ -74,7 +74,7 @@ Claude will:
 ## ⚠️ Honest limitations
 
 - **Laravel Rust is in beta.** APIs may change before 1.0. The skill tells Claude to always check the current docs, but expect some friction.
-- **PHP packages don't carry over.** Livewire, Filament, Nova and Spatie packages have no Rust equivalent yet. The skill flags them and asks you how to proceed.
+- **PHP packages don't carry over.** Spatie publishes Rust ports of Media Library and Permission. The skill checks each candidate port against your Laravel Rust version and the features your app uses. [Spatie’s Rust packages](https://spatie.be/blog/weve-brought-our-packages-to-rust)
 - **This is not a one-click converter.** It's a disciplined process that makes the migration *verifiable*. A large app will still take many sessions.
 
 ## 🤝 Contributing

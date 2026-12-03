@@ -39,7 +39,10 @@ Classify every Composer package and feature:
 |---|---|---|
 | ✅ Native in Laravel Rust | routing, Eloquent-like ORM, validation, queues, mail (Resend/SES), broadcasting/Reverb, Inertia (React/Vue/Svelte), social login, feature flags, OpenTelemetry | migrate |
 | ⚠️ Different | Blade views → **Jinja** templates; FormRequest → `#[laravel::input]` struct; casts/accessors → Rust types | rewrite |
-| ⛔ Blocker (no known equivalent yet) | **Livewire, Filament, Nova, Spatie packages**, any PHP-only package | keep in PHP, replace with a Rust crate, or rewrite — **human decision** |
+| 📦 Rust port available | `spatie/laravel-medialibrary` → [`spatie-laravel-medialibrary`](https://spatie.be/docs/laravel-medialibrary-rust/v1/installation-setup), `spatie/laravel-permission` → [`spatie-laravel-permission`](https://spatie.be/docs/laravel-permission-rust/v1/installation-laravel) | verify compatibility for each package |
+| ⛔ Blocker (no known equivalent yet) | **Livewire, Filament, Nova**, any PHP-only package | keep in PHP, replace with a Rust crate, or rewrite — **human decision** |
+
+For each candidate port, record the Composer package and Rust crate in `MIGRATION.md`. Check the crate release’s `laravel-rust` version requirement against the target app and compare the features the PHP code uses with the port’s documentation. Record any version conflict or missing feature as a blocker for the affected unit.
 
 **Stop point:** if blockers exist, present the list to the user with 3 options (partial strangler, rewrite, wait) and wait for their decision. Default recommendation, in line with Laravel's own advice: migrate the hottest parts first (APIs, heavy jobs) and keep the rest in PHP, with both apps sharing the same database.
 
