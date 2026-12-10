@@ -5,14 +5,17 @@ description: Migrate a Laravel PHP application to Laravel Rust (beta, Dec 2026) 
 
 # Laravel PHP → Laravel Rust migration
 
-Laravel Rust (crate `laravel-rust`, library name `laravel`) is a separate framework, released as a **beta on December 1, 2026**. There is **no official automatic converter**. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
+Laravel Rust (crate `laravel-rust`, library name `laravel`) is a separate framework, released as a **beta on December 1, 2026**. There is **no official automatic converter**.
+
+> Last verified against **laravel-rust 0.3.0** (December 8, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
 
 ## Non-negotiable rules
 
 1. **Never invent Laravel Rust syntax.** The API is in beta and may change before 1.0. Before writing code for any area (models, validation, queues…), read in this order:
-   - `AGENTS.md` and `.agents/skills/*` generated in the Rust project (official skills: `writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, `auth-and-authorization`, `queues-and-workflows`, `inertia-frontend`, `testing-laravel-rust-apps`);
-   - the docs at `https://laravel.com/rust/docs/<page>` (routing, validation, models, model-relationships, schema, migrations, database, queues, workflows, mail, broadcasting, inertia, views, testing, tasks, feature-flags, social-login);
-   - the crate source (`~/.cargo/registry/src/*/laravel-*`) as a last resort.
+   - `AGENTS.md` and `.agents/skills/*` generated in the Rust project (official skills include `writing-laravel-rust-apps`, `database-and-models`, `validation-and-input`, `auth-and-authorization`, `queues-and-workflows`, `inertia-frontend`, `testing-laravel-rust-apps`, `upgrading-laravel-rust`);
+   - **the docs shipped inside the installed crate**: `~/.cargo/registry/src/*/laravel-rust-<version>/docs/*.md` (offline, and guaranteed to match the version you compile against — prefer them to the website). Key pages: `models.md`, `model-relationships.md`, `queries.md`, `schema.md`, `migrations.md`, `validation.md`, `authorization.md`, `routing.md`, `urls.md`, `handlers.md`, `responses.md`, `queues.md`, `workflows.md`, `events.md`, `broadcasting.md`, `mail.md`, `notifications.md`, `templates.md`, `inertia.md`, `testing.md`, `console.md`, `upgrade.md`;
+   - the website `https://laravel.com/rust/docs/<page>` only if the crate docs are unavailable;
+   - the crate source code as a last resort.
    If these sources contradict the mapping table below, **the sources win**.
 2. **Never modify or delete the PHP app.** The Rust project lives in a sibling folder (`<app>-rust/`). The PHP app remains the reference oracle.
 3. **One unit at a time, green before the next.** A unit = one model, one route group, one job, etc. It is only "done" when `cargo build`, `cargo clippy -- -D warnings`, `cargo test` and the parity tests all pass.
@@ -54,7 +57,9 @@ cd <app>-rust
 ```
 
 - Pick the database driver via the Cargo feature in `Cargo.toml` (PostgreSQL by default; SQLite/MySQL via feature) to **match the PHP database**.
-- If several Rust apps run on the machine: set a per-app `CARGO_BUILD_BUILD_DIR` (the shared cache in `.cargo/config.toml` causes conflicts).
+- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.3.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
+- Never add `sqlx` as a dependency or import it: since 0.3 the framework has its own driver layer, and all database types live under `laravel::db`.
+- Skeletons older than 0.3 shared one Cargo build directory across apps; if you're on one and run several apps, set a per-app `CARGO_BUILD_BUILD_DIR`.
 - Read `AGENTS.md` and every `.agents/skills/` file **now**, before Phase 2.
 - Initial commit: `git init && git add . && git commit -m "scaffold"`. Commit after each green unit.
 
@@ -62,9 +67,10 @@ cd <app>-rust
 
 Goal: a schema **identical** to the PHP app's, so both apps can share the database.
 
-1. Rewrite migrations in `database/migrations/` with the Rust schema builder. Recommended for an existing app: **a single baseline migration** reproducing the current schema (from the dump), rather than replaying the PHP history. Rust migrations are **forward-only** (no `down`).
+1. Rewrite migrations in `database/migrations/` with the Rust schema builder (`laravel make:migration <name>` scaffolds one). Recommended for an existing app: **a single baseline migration** reproducing the current schema (from the dump), rather than replaying the PHP history. Rust migrations are **forward-only** (no `down`, no rollback command). Migration functions take `&mut laravel::db::Transaction<'_>` (or `&Connection`); migrations are registered in `src/app.rs` with the module-level `laravel::db::migrations!(fn migrations = "database/migrations");` declaration.
 2. Framework tables (queues, cache, feature flags, workflows): `laravel::queue::tables!()`. Make sure they don't collide with Laravel PHP's `jobs`/`cache` tables if the database is shared.
-3. **Proof:** run `laravel migrate` on an empty database, dump its schema, and diff it against the PHP dump (after normalizing ordering). Only framework tables may differ. Record every discrepancy.
+3. If the PHP app uses read replicas: Laravel Rust connections are **sticky by default** (reads go to the writer after a write in the same request/job), whereas Laravel PHP's `sticky` option defaults to off. Align with `DB_STICKY` and record the choice.
+4. **Proof:** run `laravel migrate` on an empty database, dump its schema, and diff it against the PHP dump (after normalizing ordering). Only framework tables may differ. Record every discrepancy.
 
 ## Phase 3 — Code migration order
 
@@ -85,10 +91,11 @@ Migrate in this order (each step depends on the previous ones):
 |---|---|
 | `class Post extends Model` | `#[model]` struct with typed fields; nullable columns → `Option<T>` |
 | `belongsTo` / `hasMany` | `#[belongs_to]` / `#[has_many]` |
-| `$casts` enum / json / value object | `db::Enum`, `db::Json`, `db::Embed` |
+| `$casts` enum / json / value object | `#[derive(Enum)]` (text column, serde names), `db::Json`, `db::Embed`; enums carrying data → `db::Json` |
 | `where('votes', '>', 1)` (strings) | typed fields `Post::votes`, combinable with `&`, `\|`, `!`; every chain ends with `.await?` |
 | lazy loading `$post->user` | **no lazy loading**: explicit `with(...)` required |
-| raw `DB::select(...)` | `db::query!` (captures `{var}`, `{...list}` → bound parameters) |
+| raw `DB::select(...)` | `db::query!` (captures `{var}`, `{...list}` → bound parameters); on PostgreSQL, add explicit casts (`$1::text`) where a string/JSON parameter has no type context, e.g. `concat('%', $1, '%')` |
+| `DB::connection()`, `QueryException` | `laravel::db::{connection, default_connection, Connection, Transaction, Row}`; errors via `laravel::db::DatabaseError` or `db::is_unique_violation` / `is_foreign_key_violation` |
 | `$fillable` + `Post::create($request->validated())` | `#[laravel::input(fills = Post)]` then `create!(Post { ..input })` |
 | `FormRequest::rules()` | fields annotated `#[validate(required, min_length(3), ...)]` |
 | `FormRequest::authorize()` | `#[validate(anyone)]`, `authenticated`, or a custom `authorize` function — **mandatory** |
@@ -115,6 +122,9 @@ Migrate in this order (each step depends on the previous ones):
 - **Pagination**: same response shape (`data`, `links`, `meta`) if clients depend on it.
 - **Validation error messages and shape** (422 JSON / redirect with errors): compare against PHP.
 - **Shared sessions/auth**: if PHP and Rust coexist behind the same domain, check cookie/session compatibility, or isolate by subdomain / API token.
+- **CSRF failures**: Laravel PHP answers `419 Page Expired`; Laravel Rust (≥ 0.3) answers `403` with the `X-CSRF-Error: token-mismatch` header. Port any frontend or Inertia handler that checks `status === 419` to check that header, and handle `TokenMismatch` in `src/app.rs` error rendering. Record it as an accepted difference.
+- **Unknown or wrong-method API routes**: Laravel Rust (≥ 0.3) returns JSON `{"message":"Not Found"}` (404) and `{"message":"Method Not Allowed"}` (405) under the API prefix, and non-`GET`/`HEAD` requests to unknown web URIs get a plain 404. Compare with the PHP responses your clients actually receive.
+- **Decimals**: zero values keep their scale (`"0.00"` for `DECIMAL(10,2)`), like Eloquent's `decimal:2` cast; check columns that PHP casts differently.
 
 ## Phase 4 — Proof of parity (the core of reliability)
 
@@ -122,7 +132,7 @@ Three safety nets, all mandatory:
 
 **A. Ported tests.** Every PHPUnit/Pest test for the unit is rewritten as `#[laravel::test]`. No test is dropped without a justification in the ledger.
 
-**B. Route parity.** Generate the Rust route list and compare it with `.migration/routes.json` (method + URI + auth middleware). Any PHP route missing from Rust must appear in the ledger as "intentionally not migrated".
+**B. Route parity.** Generate the Rust route list (`laravel route:list`, or `cargo run -- route:list` without the CLI; framework fallbacks such as `/api/{fallback}` are expected) and compare it with `.migration/routes.json` (method + URI + auth middleware). Any PHP route missing from Rust must appear in the ledger as "intentionally not migrated".
 
 **C. HTTP parity tests (golden).** On the same seeded database:
 
@@ -155,11 +165,20 @@ Updated after every unit, it is the migration's memory across sessions:
 
 At the start of every session: read `MIGRATION.md` and resume at the first unit that is not green.
 
+## Framework upgrades mid-migration
+
+Laravel Rust is pre-1.0 and ships breaking releases often (0.2 and 0.3 came out within the first week). When upgrading during a migration:
+
+1. Finish or commit the current unit first; never upgrade with a red unit in progress.
+2. Use the project's `upgrading-laravel-rust` agent skill if present. Otherwise bump the pinned version, run `cargo update -p laravel-rust`, and read `docs/upgrade.md` in the new crate source **in full**, applying each version section between the old and new versions in order, oldest first. Each section lists what to search for.
+3. Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `laravel route:list`, then **re-run the full parity suite**, not just the current unit: behavior changes (status codes, serialization, connection handling) can turn previously green units red.
+4. Record the upgrade, the version, and any new accepted differences in `MIGRATION.md`.
+
 ## Phase 5 — Cutover
 
 1. `cargo build --release` (cold builds are slow, several minutes, and the binary is tens of MB: that's normal).
 2. Deploy the binary (your own server or Laravel Cloud), run `migrate` from the binary if needed.
-3. Recommended progressive cutover (strangler): route a subset of paths to Rust via the reverse proxy first, monitor errors and latency, then widen.
+3. Recommended progressive cutover (strangler): route a subset of paths to Rust via the reverse proxy first, monitor errors and latency, then widen. The Rust server closes idle connections after 75 seconds: keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout (or `0`), or the proxy will hit closed connections.
 4. Never recommend a full production cutover while Laravel Rust is in beta without explicitly flagging it to the user.
 
 ## Final report to the user
