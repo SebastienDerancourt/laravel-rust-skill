@@ -7,7 +7,7 @@ description: Migrate a Laravel PHP application to Laravel Rust (beta, Dec 2026) 
 
 Laravel Rust (crate `laravel-rust`, library name `laravel`) is a separate framework, released as a **beta on December 1, 2026**. There is **no official automatic converter**.
 
-> Last verified against **laravel-rust 0.3.0** (December 8, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
+> Last verified against **laravel-rust 0.4.0** (December 16, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
 
 ## Non-negotiable rules
 
@@ -57,7 +57,7 @@ cd <app>-rust
 ```
 
 - Pick the database driver via the Cargo feature in `Cargo.toml` (PostgreSQL by default; SQLite/MySQL via feature) to **match the PHP database**.
-- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.3.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
+- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.4.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
 - Never add `sqlx` as a dependency or import it: since 0.3 the framework has its own driver layer, and all database types live under `laravel::db`.
 - Skeletons older than 0.3 shared one Cargo build directory across apps; if you're on one and run several apps, set a per-app `CARGO_BUILD_BUILD_DIR`.
 - Read `AGENTS.md` and every `.agents/skills/` file **now**, before Phase 2.
@@ -70,7 +70,8 @@ Goal: a schema **identical** to the PHP app's, so both apps can share the databa
 1. Rewrite migrations in `database/migrations/` with the Rust schema builder (`laravel make:migration <name>` scaffolds one). Recommended for an existing app: **a single baseline migration** reproducing the current schema (from the dump), rather than replaying the PHP history. Rust migrations are **forward-only** (no `down`, no rollback command). Migration functions take `&mut laravel::db::Transaction<'_>` (or `&Connection`); migrations are registered in `src/app.rs` with the module-level `laravel::db::migrations!(fn migrations = "database/migrations");` declaration.
 2. Framework tables (queues, cache, feature flags, workflows): `laravel::queue::tables!()`. Make sure they don't collide with Laravel PHP's `jobs`/`cache` tables if the database is shared.
 3. If the PHP app uses read replicas: Laravel Rust connections are **sticky by default** (reads go to the writer after a write in the same request/job), whereas Laravel PHP's `sticky` option defaults to off. Align with `DB_STICKY` and record the choice.
-4. **Proof:** run `laravel migrate` on an empty database, dump its schema, and diff it against the PHP dump (after normalizing ordering). Only framework tables may differ. Record every discrepancy.
+4. If tables use ULID keys: `laravel::str::Ulid` (≥ 0.4) stores and binds **lowercase**, like PHP's `HasUlids`. Check the existing data for uppercase ULIDs (e.g. written from a raw `Str::ulid()`): on PostgreSQL and SQLite, `find`, route model binding and `where` silently miss those rows. Lowercasing them (keys **and** referencing columns, dropping and re-adding foreign keys around the updates) changes data the PHP app also uses: it's a human decision to record in the ledger.
+5. **Proof:** run `laravel migrate` on an empty database, dump its schema, and diff it against the PHP dump (after normalizing ordering). Only framework tables may differ. Record every discrepancy.
 
 ## Phase 3 — Code migration order
 
@@ -97,7 +98,7 @@ Migrate in this order (each step depends on the previous ones):
 | raw `DB::select(...)` | `db::query!` (captures `{var}`, `{...list}` → bound parameters); on PostgreSQL, add explicit casts (`$1::text`) where a string/JSON parameter has no type context, e.g. `concat('%', $1, '%')` |
 | `DB::connection()`, `QueryException` | `laravel::db::{connection, default_connection, Connection, Transaction, Row}`; errors via `laravel::db::DatabaseError` or `db::is_unique_violation` / `is_foreign_key_violation` |
 | `$fillable` + `Post::create($request->validated())` | `#[laravel::input(fills = Post)]` then `create!(Post { ..input })` |
-| `FormRequest::rules()` | fields annotated `#[validate(required, min_length(3), ...)]` |
+| `FormRequest::rules()` | fields annotated `#[validate(required, min_length(3), ...)]`; choice rules take an array, even for one value (≥ 0.4): `in:draft,published` → `one_of(["draft", "published"])`, same for `not_one_of`, `contains`, `doesnt_contain`; `required_if:status,a,b` → `required_if(status, ["a", "b"])` (matches any value) |
 | `FormRequest::authorize()` | `#[validate(anyone)]`, `authenticated`, or a custom `authorize` function — **mandatory** |
 | `'sometimes'` on PATCH | `Sometimes<T>` |
 | password field | `Password` / `PasswordHash` |
@@ -124,7 +125,8 @@ Migrate in this order (each step depends on the previous ones):
 - **Shared sessions/auth**: if PHP and Rust coexist behind the same domain, check cookie/session compatibility, or isolate by subdomain / API token.
 - **CSRF failures**: Laravel PHP answers `419 Page Expired`; Laravel Rust (≥ 0.3) answers `403` with the `X-CSRF-Error: token-mismatch` header. Port any frontend or Inertia handler that checks `status === 419` to check that header, and handle `TokenMismatch` in `src/app.rs` error rendering. Record it as an accepted difference.
 - **Unknown or wrong-method API routes**: Laravel Rust (≥ 0.3) returns JSON `{"message":"Not Found"}` (404) and `{"message":"Method Not Allowed"}` (405) under the API prefix, and non-`GET`/`HEAD` requests to unknown web URIs get a plain 404. Compare with the PHP responses your clients actually receive.
-- **Decimals**: zero values keep their scale (`"0.00"` for `DECIMAL(10,2)`), like Eloquent's `decimal:2` cast; check columns that PHP casts differently.
+- **Decimals**: zero values keep their scale (`"0.00"` for `DECIMAL(10,2)`), like Eloquent's `decimal:2` cast; check columns that PHP casts differently. `Decimal::round` (≥ 0.4) rounds halfway values away from zero, like PHP's `round()`.
+- **ULIDs in responses**: `laravel::str::Ulid` (≥ 0.4) serializes in lowercase. A PHP endpoint that exposes an uppercase `Str::ulid()` value will differ; compare the case explicitly, don't mask it.
 
 ## Phase 4 — Proof of parity (the core of reliability)
 
@@ -167,18 +169,24 @@ At the start of every session: read `MIGRATION.md` and resume at the first unit 
 
 ## Framework upgrades mid-migration
 
-Laravel Rust is pre-1.0 and ships breaking releases often (0.2 and 0.3 came out within the first week). When upgrading during a migration:
+Laravel Rust is pre-1.0 and ships breaking releases often (0.2, 0.3 and 0.4 all came out in December 2026). When upgrading during a migration:
 
 1. Finish or commit the current unit first; never upgrade with a red unit in progress.
 2. Use the project's `upgrading-laravel-rust` agent skill if present. Otherwise bump the pinned version, run `cargo update -p laravel-rust`, and read `docs/upgrade.md` in the new crate source **in full**, applying each version section between the old and new versions in order, oldest first. Each section lists what to search for.
 3. Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `laravel route:list`, then **re-run the full parity suite**, not just the current unit: behavior changes (status codes, serialization, connection handling) can turn previously green units red.
 4. Record the upgrade, the version, and any new accepted differences in `MIGRATION.md`.
 
+Moving from 0.3 to 0.4, watch for the changes the compiler won't necessarily flag:
+
+- **ULIDs stored by a Rust app on 0.3 or earlier are uppercase** and no longer match on PostgreSQL and SQLite: lowercase the keys and the columns that reference them in a migration, as described in `docs/upgrade.md`.
+- **`required_if(ids, [1, 2])` and other conditional rules** now match any value in the array; to compare the whole array, use `json!([1, 2])`.
+- **"Remember me" cookies issued by earlier versions are rejected**: if the Rust app already serves real users, they will have to sign in again when their session expires.
+
 ## Phase 5 — Cutover
 
 1. `cargo build --release` (cold builds are slow, several minutes, and the binary is tens of MB: that's normal).
 2. Deploy the binary (your own server or Laravel Cloud), run `migrate` from the binary if needed.
-3. Recommended progressive cutover (strangler): route a subset of paths to Rust via the reverse proxy first, monitor errors and latency, then widen. The Rust server closes idle connections after 75 seconds: keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout (or `0`), or the proxy will hit closed connections.
+3. Recommended progressive cutover (strangler): route a subset of paths to Rust via the reverse proxy first, monitor errors and latency, then widen. The Rust server closes idle connections after 75 seconds: keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout (or `0`), or the proxy will hit closed connections. Request bodies arriving slower than 16 KB per 60 seconds on average get a `408`: raise `SERVER_BODY_TIMEOUT` (or set it to `0`) if clients upload large files over slow networks.
 4. Never recommend a full production cutover while Laravel Rust is in beta without explicitly flagging it to the user.
 
 ## Final report to the user
