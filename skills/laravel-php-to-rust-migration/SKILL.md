@@ -7,7 +7,7 @@ description: Migrate a Laravel PHP application to Laravel Rust (beta, Dec 2026) 
 
 Laravel Rust (crate `laravel-rust`, library name `laravel`) is a separate framework, released as a **beta on December 1, 2026**. There is **no official automatic converter**.
 
-> Last verified against **laravel-rust 0.5.0** (December 22, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
+> Last verified against **laravel-rust 0.6.0** (December 26, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
 
 ## Non-negotiable rules
 
@@ -40,8 +40,8 @@ Classify every Composer package and feature:
 
 | Status | Examples | Action |
 |---|---|---|
-| ✅ Native in Laravel Rust | routing, Eloquent-like ORM, validation, queues, mail (Resend/SES), broadcasting/Reverb, Inertia (React/Vue/Svelte), social login, feature flags, OpenTelemetry, localization (≥ 0.5), AI SDK (`ai` feature, ≥ 0.5) | migrate |
-| ⚠️ Different | Blade views → **Jinja** templates; FormRequest → `#[laravel::input]` struct; casts/accessors → Rust types | rewrite |
+| ✅ Native in Laravel Rust | routing, Eloquent-like ORM, validation, queues, mail (Resend/SES), broadcasting/Reverb, Inertia (React/Vue/Svelte), social login, feature flags, OpenTelemetry, localization (≥ 0.5), AI SDK (`ai` feature, ≥ 0.5), API tokens and two-factor authentication (≥ 0.6) | migrate |
+| ⚠️ Different | Blade views → **Jinja** templates; FormRequest → `#[laravel::input]` struct; casts/accessors → Rust types; Sanctum tokens / Fortify 2FA → built-in `PersonalAccessToken` / `two_factor` field (≥ 0.6), whose schemas differ from Sanctum's `personal_access_tokens` table and Fortify's `two_factor_*` columns: existing tokens and secrets don't carry over as-is (human decision) | rewrite |
 | ⛔ Blocker (no known equivalent yet) | **Livewire, Filament, Nova, Spatie packages**, any PHP-only package | keep in PHP, replace with a Rust crate, or rewrite — **human decision** |
 
 **Stop point:** if blockers exist, present the list to the user with 3 options (partial strangler, rewrite, wait) and wait for their decision. Default recommendation, in line with Laravel's own advice: migrate the hottest parts first (APIs, heavy jobs) and keep the rest in PHP, with both apps sharing the same database.
@@ -57,7 +57,7 @@ cd <app>-rust
 ```
 
 - Pick the database driver via the Cargo feature in `Cargo.toml` (PostgreSQL by default; SQLite/MySQL via feature) to **match the PHP database**.
-- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.5.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
+- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.6.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
 - Never add `sqlx` as a dependency or import it: since 0.3 the framework has its own driver layer, and all database types live under `laravel::db`.
 - Skeletons older than 0.3 shared one Cargo build directory across apps; if you're on one and run several apps, set a per-app `CARGO_BUILD_BUILD_DIR`.
 - If the PHP app is multilingual, set `APP_LOCALE` and `APP_FALLBACK_LOCALE` (≥ 0.5) to the `locale` and `fallback_locale` of its `config/app.php`.
@@ -73,7 +73,9 @@ Goal: a schema **identical** to the PHP app's, so both apps can share the databa
 3. If the PHP app uses read replicas: Laravel Rust connections are **sticky by default** (reads go to the writer after a write in the same request/job), whereas Laravel PHP's `sticky` option defaults to off. Align with `DB_STICKY` and record the choice.
 4. Lost connections: Laravel Rust (≥ 0.5) reruns a query once on a new connection if the connection drops, writes included (not cursors, not queries inside a transaction). A write the database had already committed can then apply twice: make sure writes that must not repeat (orders, payments) are protected by a unique index, and record any missing one in the ledger.
 5. If tables use ULID keys: `laravel::str::Ulid` (≥ 0.4) stores and binds **lowercase**, like PHP's `HasUlids`. Check the existing data for uppercase ULIDs (e.g. written from a raw `Str::ulid()`): on PostgreSQL and SQLite, `find`, route model binding and `where` silently miss those rows. Lowercasing them (keys **and** referencing columns, dropping and re-adding foreign keys around the updates) changes data the PHP app also uses: it's a human decision to record in the ledger.
-6. **Proof:** run `laravel migrate` on an empty database, dump its schema, and diff it against the PHP dump (after normalizing ordering). Only framework tables may differ. Record every discrepancy.
+6. Default table names (and `.constrained()` foreign keys) come from the framework's English plural rules, which may differ from PHP's for irregular or uncountable nouns (they changed in 0.6: `Feedback` → `feedback`, `Medium` → `media`). For every model, compare with the PHP table (`php artisan model:show`) and set `#[model(table = "...")]` whenever they differ; in migrations, use `.references("<table>")` instead of `.constrained()` in that case.
+7. IP address columns: `table.ip_address(..)` (≥ 0.6) creates `inet` on PostgreSQL, like PHP's `ipAddress()`. Map them to `std::net::IpAddr`, not `String` (a `String` field can't read `inet`).
+8. **Proof:** run `laravel migrate` on an empty database, dump its schema, and diff it against the PHP dump (after normalizing ordering). Only framework tables may differ. Record every discrepancy.
 
 ## Phase 3 — Code migration order
 
@@ -100,13 +102,14 @@ Migrate in this order (each step depends on the previous ones):
 | raw `DB::select(...)` | `db::query!` (captures `{var}`, `{...list}` → bound parameters); on PostgreSQL, add explicit casts (`$1::text`) where a string/JSON parameter has no type context, e.g. `concat('%', $1, '%')` |
 | `DB::connection()`, `QueryException` | `laravel::db::{connection, default_connection, Connection, Transaction, Row}`; errors via `laravel::db::DatabaseError` or `db::is_unique_violation` / `is_foreign_key_violation` |
 | `$fillable` + `Post::create($request->validated())` | `#[laravel::input(fills = Post)]` then `create!(Post { ..input })` |
-| `FormRequest::rules()` | fields annotated `#[validate(required, min_length(3), ...)]`; choice rules take an array, even for one value (≥ 0.4): `in:draft,published` → `one_of(["draft", "published"])`, same for `not_one_of`, `contains`, `doesnt_contain`; `required_if:status,a,b` → `required_if(status, ["a", "b"])` (matches any value) |
+| `FormRequest::rules()` | fields annotated `#[validate(required, min_length(3), ...)]`; choice rules take an array, even for one value (≥ 0.4): `in:draft,published` → `one_of(["draft", "published"])`, same for `not_one_of`, `contains`, `doesnt_contain`; `required_if:status,a,b` → `required_if(status, ["a", "b"])` (matches any value); `distinct` only on a list (≥ 0.6): `'tags.*' => 'distinct'` → `distinct` on a `Vec<T>`, `'invitees.*.email' => 'distinct'` → `distinct(email)` on the `Vec<Invitee>` |
 | `FormRequest::authorize()` | `#[validate(anyone)]`, `authenticated`, or a custom `authorize` function — **mandatory** |
 | `'sometimes'` on PATCH | `Sometimes<T>` |
 | password field | `Password` / `PasswordHash` |
 | `Route::get('/posts/{post}', ...)` | `src/routes/web.rs` / `src/routes/api.rs`, handlers in `src/http/handlers/`, route model binding preserved |
 | `route('posts.show', $post)` / `redirect()->route(...)` | `route!(posts::show, &post)` / `redirect!(posts::show, &post)` (compile-checked) |
 | `auth()->user()` | `Authenticated<User>` extractor |
+| `Auth::attempt()` + `RateLimiter` login throttling | `auth.attempt(..)` throttles by default (≥ 0.6: five attempts per minute per login and client network); match the PHP limit with `.throttle(Limit::per_minute(n))` instead of porting the manual counting |
 | controller returning JSON | `async fn ... -> laravel::Result<Json<T>>`; `laravel::http::Created(x)` for 201, `NoContent` for 204 |
 | `implements ShouldQueue` + `$tries`, `$backoff`, `$timeout` | `Queueable` derive + `#[job(...)]` (durations like `2.minutes()`), dependencies via `Inject<T>` |
 | `ShouldBeUnique` / `$uniqueFor` | `#[job(unique)]` / `#[job(unique_for = 1.hours())]` + `unique_id`; awaiting `queue::dispatch` returns `Option<JobId>` (≥ 0.5), `None` when the duplicate was skipped |
@@ -115,6 +118,7 @@ Migrate in this order (each step depends on the previous ones):
 | `Mailable` | `Mailable` derive |
 | Blade | Jinja templates |
 | `__('Welcome, :name', [...])` / `trans_choice()` | `lang::get!("Welcome, :name", name = ..)` / `lang::choice!(count, singular, plural)` (≥ 0.5); translations live **only** in `lang/<locale>.json`, keyed by the English text: convert PHP array files (`lang/en/*.php`, short keys) and pipe plurals (`{0} ...\|[1,*] ...`) to JSON entries with plural-category objects (`"=0"`, `"one"`, `"other"`); `laravel lang:publish <locale>` adds Laravel's own messages, validation included |
+| `Isolatable` command + `isolationLockExpiresAt()` | `#[command("feeds:sync", isolated, isolated_for = 10.minutes())]`, or an `isolated_for` method on a command struct (≥ 0.6; a method still named `isolation_lock_expires_at` is silently ignored and the lock lasts one hour) |
 | PHPUnit / Pest | `#[laravel::test]` (isolated in-memory app, controllable clock) + `cargo test` |
 | long job chains / sagas | consider `#[workflow]` (requires a queue that supports delayed jobs) |
 
@@ -130,7 +134,9 @@ Migrate in this order (each step depends on the previous ones):
 - **CSRF failures**: Laravel PHP answers `419 Page Expired`; Laravel Rust (≥ 0.3) answers `403` with the `X-CSRF-Error: token-mismatch` header. Port any frontend or Inertia handler that checks `status === 419` to check that header, and handle `TokenMismatch` in `src/app.rs` error rendering. Record it as an accepted difference.
 - **Unknown or wrong-method API routes**: Laravel Rust (≥ 0.3) returns JSON `{"message":"Not Found"}` (404) and `{"message":"Method Not Allowed"}` (405) under the API prefix, and non-`GET`/`HEAD` requests to unknown web URIs get a plain 404. Compare with the PHP responses your clients actually receive.
 - **Decimals**: zero values keep their scale (`"0.00"` for `DECIMAL(10,2)`), like Eloquent's `decimal:2` cast; check columns that PHP casts differently. `Decimal::round` (≥ 0.4) rounds halfway values away from zero, like PHP's `round()`.
-- **Rate limiting**: Laravel Rust (≥ 0.5) counts guest limits and login throttling per IPv6 `/64` network (IPv4 stays per address). If the PHP limiters key on the raw `$request->ip()`, IPv6 clients sharing a network hit `429` sooner in Rust: record it as an accepted difference, and build custom limit keys from `request.ip_network()`.
+- **Rate limiting**: Laravel Rust (≥ 0.5) counts guest limits and login throttling per IPv6 `/64` network (IPv4 stays per address). If the PHP limiters key on the raw `$request->ip()`, IPv6 clients sharing a network hit `429` sooner in Rust: record it as an accepted difference, and build custom limit keys from `request.ip_network()`. Throttled logins (≥ 0.6) answer JSON clients with `429`, where a Breeze-style `LoginRequest::ensureIsNotRateLimited()` answers `422`: compare and record it.
+- **Resource route parameters**: their names come from the framework's singular rules (`media` → `{medium}`, `data` → `{data}` since 0.6). Check irregular and uncountable resource names against the PHP route list.
+- **Upserts on MySQL/MariaDB** (≥ 0.6): a row conflicting on a unique index other than the named columns fails with a unique violation, whereas PHP's `upsert` (`ON DUPLICATE KEY UPDATE`) silently updates that other row. Cover the case in mutation parity tests and record the difference.
 - **ULIDs in responses**: `laravel::str::Ulid` (≥ 0.4) serializes in lowercase. A PHP endpoint that exposes an uppercase `Str::ulid()` value will differ; compare the case explicitly, don't mask it.
 
 ## Phase 4 — Proof of parity (the core of reliability)
@@ -174,7 +180,7 @@ At the start of every session: read `MIGRATION.md` and resume at the first unit 
 
 ## Framework upgrades mid-migration
 
-Laravel Rust is pre-1.0 and ships breaking releases often (0.2, 0.3, 0.4 and 0.5 all came out in December 2026). When upgrading during a migration:
+Laravel Rust is pre-1.0 and ships breaking releases often (0.2, 0.3, 0.4, 0.5 and 0.6 all came out in December 2026). When upgrading during a migration:
 
 1. Finish or commit the current unit first; never upgrade with a red unit in progress.
 2. Use the project's `upgrading-laravel-rust` agent skill if present. Otherwise bump the pinned version, run `cargo update -p laravel-rust`, and read `docs/upgrade.md` in the new crate source **in full**, applying each version section between the old and new versions in order, oldest first. Each section lists what to search for.
@@ -191,6 +197,15 @@ Moving from 0.4 to 0.5, the compiler flags stored `JobId`/`ChainDispatched` valu
 
 - **Queries are now retried once after a lost connection, writes included**: a committed write can apply twice; add unique indexes where a repeat would be harmful.
 - **Guest rate limits and login throttling now group IPv6 addresses by `/64` network**: re-check rate-limit parity cases, and switch custom keys from `request.ip()` to `request.ip_network()` if you want the same behavior.
+
+Moving from 0.5 to 0.6, the compiler flags named `RelationCount` types (now `RelationAggregate<u64>`), full struct literals of `S3Disk`, `Mail`, `Anthropic` and `Cloud` (fill the new fields with `..Type::from_env(env)`) or of AI SDK types missing their new fields, and `#[validate(distinct)]` on a single-value field. It won't flag:
+
+- **Some default table names and resource route parameters changed** (`Feedback` → `feedback`, `Medium` → `media`, `{media}` → `{medium}`), and `.constrained()` follows: pin the old names with `#[model(table = "...")]` / `.references("...")`, then re-run the schema diff and route parity.
+- **`isolation_lock_expires_at` is silently ignored**: rename it to `isolated_for`, or the lock falls back to one hour.
+- **Login throttling is on by default** (five attempts per minute, JSON `429` instead of `422`): remove manual `rate_limit::attempt` counting and re-check login parity cases.
+- **PostgreSQL `ip_address` columns are now `inet`** on freshly migrated databases (tests included): `String` fields fail, switch them to `std::net::IpAddr`.
+- **MySQL/MariaDB upserts conflicting on another unique index now fail** instead of updating that row.
+- **A user field named `two_factor` is now treated as two-factor credentials** (rename it and keep the column with `#[column("two_factor")]`), and `zh_TW`/`zh_HK` visitors no longer read `lang/zh.json` (add `lang/zh_Hant.json`).
 
 ## Phase 5 — Cutover
 
