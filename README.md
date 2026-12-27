@@ -5,7 +5,7 @@
 **Migrate your Laravel PHP app to Laravel Rust with Claude: incremental, test-verified, no blind rewrites.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Laravel Rust](https://img.shields.io/badge/laravel--rust-0.6.0-orange.svg)](https://crates.io/crates/laravel-rust)
+[![Laravel Rust](https://img.shields.io/badge/laravel--rust-0.7.0-orange.svg)](https://crates.io/crates/laravel-rust)
 [![Claude Skill](https://img.shields.io/badge/Claude-skill-8A63D2.svg)](#installation)
 
 </div>
@@ -68,7 +68,7 @@ Claude will:
 ## 📋 Requirements
 
 - Rust ≥ 1.99, Node.js LTS, Git
-- laravel-rust **0.6.x** (last verified against 0.6.0; the skill also guides Claude through framework upgrades mid-migration)
+- laravel-rust **0.7.x** (last verified against 0.7.0; the skill also guides Claude through framework upgrades mid-migration)
 - The new [Laravel CLI](https://laravel.com/rust/docs/installation) (`laravel --version` should print `Laravel CLI…`)
 - Your existing Laravel PHP app, runnable locally (it serves as the reference for parity tests)
 

@@ -7,7 +7,7 @@ description: Migrate a Laravel PHP application to Laravel Rust (beta, Dec 2026) 
 
 Laravel Rust (crate `laravel-rust`, library name `laravel`) is a separate framework, released as a **beta on December 1, 2026**. There is **no official automatic converter**.
 
-> Last verified against **laravel-rust 0.6.0** (December 26, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
+> Last verified against **laravel-rust 0.7.0** (December 27, 2026). Pre-1.0 releases ship breaking changes every few days: always trust the installed crate's own docs over this file. This skill makes the migration reliable not by translating line by line, but by enforcing: (1) a single source of truth for syntax, (2) a strict migration order, (3) proof of behavioral parity at every step.
 
 ## Non-negotiable rules
 
@@ -57,10 +57,11 @@ cd <app>-rust
 ```
 
 - Pick the database driver via the Cargo feature in `Cargo.toml` (PostgreSQL by default; SQLite/MySQL via feature) to **match the PHP database**.
-- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.6.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
+- **Pin the framework version** for the whole migration (e.g. `laravel-rust = "=0.7.0"`) and record it at the top of `MIGRATION.md`. Upgrade deliberately (see "Framework upgrades mid-migration"), never as a side effect of `cargo update`.
 - Never add `sqlx` as a dependency or import it: since 0.3 the framework has its own driver layer, and all database types live under `laravel::db`.
 - Skeletons older than 0.3 shared one Cargo build directory across apps; if you're on one and run several apps, set a per-app `CARGO_BUILD_BUILD_DIR`.
 - If the PHP app is multilingual, set `APP_LOCALE` and `APP_FALLBACK_LOCALE` (≥ 0.5) to the `locale` and `fallback_locale` of its `config/app.php`.
+- If you reuse the PHP `.env` and it sets `ASSET_URL`: Laravel Rust (≥ 0.7) loads the built Vite assets from that URL at runtime. Set it both where `npm run build` runs and where the app runs, and upload `public/build` to the CDN as `/build` (see `templates.md`), or remove it.
 - Read `AGENTS.md` and every `.agents/skills/` file **now**, before Phase 2.
 - Initial commit: `git init && git add . && git commit -m "scaffold"`. Commit after each green unit.
 
@@ -180,7 +181,7 @@ At the start of every session: read `MIGRATION.md` and resume at the first unit 
 
 ## Framework upgrades mid-migration
 
-Laravel Rust is pre-1.0 and ships breaking releases often (0.2, 0.3, 0.4, 0.5 and 0.6 all came out in December 2026). When upgrading during a migration:
+Laravel Rust is pre-1.0 and ships breaking releases often (0.2 through 0.7 all came out in December 2026). When upgrading during a migration:
 
 1. Finish or commit the current unit first; never upgrade with a red unit in progress.
 2. Use the project's `upgrading-laravel-rust` agent skill if present. Otherwise bump the pinned version, run `cargo update -p laravel-rust`, and read `docs/upgrade.md` in the new crate source **in full**, applying each version section between the old and new versions in order, oldest first. Each section lists what to search for.
@@ -207,10 +208,19 @@ Moving from 0.5 to 0.6, the compiler flags named `RelationCount` types (now `Rel
 - **MySQL/MariaDB upserts conflicting on another unique index now fail** instead of updating that row.
 - **A user field named `two_factor` is now treated as two-factor credentials** (rename it and keep the column with `#[column("two_factor")]`), and `zh_TW`/`zh_HK` visitors no longer read `lang/zh.json` (add `lang/zh_Hant.json`).
 
+Moving from 0.6 to 0.7, the compiler flags full `config::app::App { .. }` literals missing `asset_url` (add `asset_url: None` or `..App::from_env(env)`). It won't flag:
+
+- **`ASSET_URL` is now honored at runtime** for built Vite assets: if it is set, upload `public/build` to the CDN before deploying, or remove it.
+- **`SQS_REGION`, when set, now wins over `AWS_DEFAULT_REGION`** for the `sqs` connection; PHP's default `config/queue.php` reads only `AWS_DEFAULT_REGION`, so check both point to the same queues if the apps share them.
+- **Typesense searches filtering on `null` now return an error** (index a boolean field and filter on it instead); Meilisearch errors when a range or list comparison involves `null`.
+- **AI SDK**: stored conversations re-read attached files on later turns (keep them), `Attachment::from_url` errors for non-image files on OpenAI-compatible providers, and a `web_search()` domain filter makes Gemini requests fail.
+- **`workflow:recover` waits until a run is 15 minutes overdue** before requeuing it.
+- **Upgrading doesn't refresh `.agents/skills/`**: ask the coding agent to update them from the matching framework tag (see `docs/upgrade.md`), keeping project-specific changes.
+
 ## Phase 5 — Cutover
 
 1. `cargo build --release` (cold builds are slow, several minutes, and the binary is tens of MB: that's normal).
-2. Deploy the binary (your own server or Laravel Cloud), run `migrate` from the binary if needed.
+2. Deploy the binary (your own server or Laravel Cloud), run `migrate` from the binary if needed. If the production environment sets `ASSET_URL`, upload `public/build` to the CDN first (≥ 0.7), or pages will request assets the CDN doesn't have.
 3. Recommended progressive cutover (strangler): route a subset of paths to Rust via the reverse proxy first, monitor errors and latency, then widen. The Rust server closes idle connections after 75 seconds: keep `SERVER_IDLE_TIMEOUT` above the proxy's upstream idle timeout (or `0`), or the proxy will hit closed connections. Request bodies arriving slower than 16 KB per 60 seconds on average get a `408`: raise `SERVER_BODY_TIMEOUT` (or set it to `0`) if clients upload large files over slow networks.
 4. Never recommend a full production cutover while Laravel Rust is in beta without explicitly flagging it to the user.
 
